@@ -308,8 +308,8 @@ fn lay_out(places: &mut [Place], gap: usize) -> Vec<Span> {
 #[derive(Clone)]
 pub(super) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
-    /// (title heap, slot): it is made to show our buffer instead.
-    Slot(usize, u32),
+    /// (original host owner, slot): it is made to show our buffer instead.
+    Slot(std::sync::Arc<crate::descriptor::host::HostHeap>, u32),
     /// A buffer the card can write, filled from its beginning.
     Buffer(ID3D12Resource),
 }
@@ -772,7 +772,7 @@ enum To {
     /// A host copy, and the title address.
     Copy(Arc<Shadow>, usize),
     /// A descriptor slot (title heap, slot).
-    Slot(usize, u32),
+    Slot(std::sync::Arc<crate::descriptor::host::HostHeap>, u32),
     /// A buffer's beginning.
     Buffer(ID3D12Resource),
 }
@@ -875,7 +875,7 @@ pub(super) struct Taken {
 /// made a view of the bytes the list copies into the buffer between
 /// ([`Own`]) for them (heap, index, address, bytes).
 pub(super) struct Slots {
-    ops: Vec<(usize, u32, u64, u32)>,
+    ops: Vec<(std::sync::Arc<crate::descriptor::host::HostHeap>, u32, u64, u32)>,
     between: ID3D12Resource,
     parts: usize,
 }
@@ -895,10 +895,9 @@ impl Slots {
     pub(super) fn write(self) {
         let Slots { ops, between, parts } = self;
         crate::land::each_view(true, parts, &|part| {
-            for &(heap, index, gpu, len) in &ops {
+            for &(ref heap, index, gpu, len) in &ops {
                 if index as usize / 4 % parts == part {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(heap, index, &between, gpu, len);
+                    heap.constant_at(index, &between, gpu, len);
                 }
             }
         });
@@ -1156,8 +1155,8 @@ impl Host {
             Some(Slots {
                 ops: ops
                     .iter()
-                    .filter_map(|op| match op.to {
-                        To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
+                    .filter_map(|op| match &op.to {
+                        To::Slot(heap, index) => Some((heap.clone(), *index, gpu + op.at, op.len as u32)),
                         _ => None,
                     })
                     .collect(),
@@ -1172,16 +1171,26 @@ impl Host {
                 let mut batch = Vec::with_capacity(ops.len());
                 for op in &ops {
                     if let To::Slot(heap, index) = &op.to {
-                        batch.push((*heap, *index, gpu + op.at, op.len as u32));
+                        batch.push((
+                            std::sync::Arc::downgrade(heap),
+                            *index,
+                            gpu + op.at,
+                            op.len as u32,
+                        ));
                     }
                 }
-                crate::descriptor::constant_slots(&own.between, &batch);
+                crate::descriptor::constant_slots_owned(&own.between, &batch);
             } else {
-                let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> =
+                let mut buckets: Vec<Vec<(std::sync::Weak<crate::descriptor::host::HostHeap>, u32, u64, u32)>> =
                     (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
                 for op in &ops {
                     if let To::Slot(heap, index) = &op.to {
-                        buckets[*index as usize / 4 % parts].push((*heap, *index, gpu + op.at, op.len as u32));
+                        buckets[*index as usize / 4 % parts].push((
+                            std::sync::Arc::downgrade(heap),
+                            *index,
+                            gpu + op.at,
+                            op.len as u32,
+                        ));
                     }
                 }
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = buckets
@@ -1189,7 +1198,7 @@ impl Host {
                     .filter(|b| !b.is_empty())
                     .map(|bucket| {
                         let between = own.between.clone();
-                        Box::new(move || crate::descriptor::constant_slots(&between, &bucket)) as Box<dyn FnOnce() + Send>
+                        Box::new(move || crate::descriptor::constant_slots_owned(&between, &bucket)) as Box<dyn FnOnce() + Send>
                     })
                     .collect();
                 crate::shadow::wide_run(jobs);
@@ -1319,6 +1328,49 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_slots_retain_distinct_heap_owners_until_written() {
+        use crate::host::descriptor_heap_tests::{read_constants, upload_constants};
+
+        let Some(device) = crate::host::host() else {
+            eprintln!("skipping split descriptor readback: no D3D12 device");
+            return;
+        };
+        let a = Arc::new(crate::descriptor::host::HostHeap::new(false, 5).expect("first heap"));
+        let b = Arc::new(crate::descriptor::host::HostHeap::new(false, 5).expect("second heap"));
+        let expected = [0x1234_5678, 0xabcd_ef01, 0xfeed_dcba];
+        let between = upload_constants(device, &[0, expected[0], expected[1], expected[2]]);
+        // SAFETY: a live upload buffer.
+        let gpu = unsafe { between.GetGPUVirtualAddress() };
+        // All three slots start with the sentinel CBV. Missing a write reads zero.
+        for (heap, index) in [(&a, 0), (&b, 0), (&b, 4)] {
+            heap.constant_at(index, &between, gpu, 64);
+        }
+        let a_weak = Arc::downgrade(&a);
+        let b_weak = Arc::downgrade(&b);
+        let slots = Slots {
+            ops: vec![
+                (a.clone(), 0, gpu + 256, 64),
+                (b.clone(), 0, gpu + 512, 64),
+                (b.clone(), 4, gpu + 768, 64),
+            ],
+            between: between.clone(),
+            parts: 2,
+        };
+        drop(a);
+        drop(b);
+        let a = a_weak.upgrade().expect("queued operation retains the first heap");
+        let b = b_weak.upgrade().expect("queued operation retains the second heap");
+
+        slots.write();
+
+        assert_eq!(
+            read_constants(device, &[(&a, 0), (&b, 0), (&b, 4)]),
+            expected,
+            "each split-sender CBV must resolve to its own input value"
+        );
+    }
 
     fn place(from: usize, src: usize, len: usize, level: u32, slot: bool) -> Place {
         Place { from, src, len, level, slot, at: 0 }

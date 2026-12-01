@@ -3231,6 +3231,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Host descriptor heaps used by this list, retained through its fence.
+    heaps: std::collections::HashMap<u64, std::sync::Arc<crate::descriptor::host::HostHeap>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -9373,6 +9375,13 @@ impl HostList {
         }
     }
 
+    pub(crate) fn keep_heap(&self, heap: &std::sync::Arc<crate::descriptor::host::HostHeap>) {
+        self.deferred()
+            .heaps
+            .entry(heap.id())
+            .or_insert_with(|| heap.clone());
+    }
+
     /// Whether this is the first time since the reset that the list asks
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
@@ -13021,6 +13030,7 @@ mod list_upload_tests {
             pool.0.clear();
             pool.1 = 0;
         }
+
         // Sole reference returns to pool and is recycled for matching size/kind.
         let u = take_list_upload(host, 200 << 10, false).expect("list upload");
         assert_eq!(u.size, 256 << 10);
@@ -13057,6 +13067,9 @@ mod list_upload_tests {
 
     const LIST_UPLOAD_MAX_TEST: u64 = 16 << 20;
 }
+
+#[cfg(test)]
+pub(crate) mod descriptor_heap_tests;
 
 #[cfg(test)]
 mod refresh_tests {
