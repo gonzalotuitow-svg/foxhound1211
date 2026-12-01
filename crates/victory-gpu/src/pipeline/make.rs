@@ -12,8 +12,13 @@
 //! bake) are there at once as before; past the budget a draw or dispatch
 //! whose pipeline is not ready is dropped, as an untranslated one is.
 //!
-//! The default budget is half a second per title frame. A pass the title
-//! runs only once and whose pipeline takes longer is lost. Passes over the
+//! The default budget is 100 ms per title frame (`VICTORY_PIPELINE_WAIT_MS`).
+//! It was half a second: on an RTX 5070 the first crash or explosion of a
+//! kind held frames of 490 ms, and up to 2.5 s, while effects never seen
+//! before were made. At 100 ms those stalls went, and in 25 minutes of play
+//! fewer than one draw a frame was dropped while being made, in ten
+//! five-second windows. A pass the title runs only once and whose pipeline
+//! takes longer is lost. Passes over the
 //! screen (no vertex input, no depth) have workers and a longer budget of
 //! their own ([`screen_budget`]): the title fills its lighting tables with
 //! such draws once, at the world's first frame, and behind a world's worth of
@@ -37,6 +42,7 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    completion: Completion,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -150,6 +156,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            completion: Completion::default(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -160,15 +167,17 @@ impl Pending {
     }
 
     fn make(&self) {
+        let mut published = false;
         self.made.get_or_init(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            published = true;
             made
         });
-        let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        done.notify_all();
+        if published {
+            self.completion.notify();
+        }
     }
 }
 
@@ -177,7 +186,6 @@ impl Pending {
 /// "being made"; `None` if it has one. (A pipeline left out is never made:
 /// it was counted as "being made" in every frame, some 630 indirect
 /// ray-tracing resolves a frame in gameplay, while no pipeline was queued.)
-#[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     if let Some(why) = p.left_out {
         return Some(format!("left out on purpose: {why}"));
@@ -193,9 +201,9 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
                 .map(|s| format!("{} {}", s.stage, s.hash))
                 .collect();
             Some(if failed.is_empty() {
-                format!("refused {:?}", p.shaders)
+                format!("refused by the driver: {}", hashes(p))
             } else {
-                failed.join(" + ")
+                format!("does not translate: {}", failed.join(" + "))
             })
         }
     }
@@ -207,8 +215,37 @@ pub(crate) fn hashes(p: &Pending) -> String {
     hashes.join("+")
 }
 
-/// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+/// Only wakes waiters for the pipeline that published a result.
+/// The result itself (a PSO or a refusal) still lives in `made`.
+#[derive(Default)]
+struct Completion {
+    lock: Mutex<()>,
+    done: Condvar,
+    #[cfg(test)]
+    notifications: AtomicU64,
+}
+
+impl Completion {
+    /// Called after publication. Serializes with the predicate check
+    /// immediately before a waiter releases this lock and sleeps.
+    fn notify(&self) {
+        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        self.notifications.fetch_add(1, Ordering::Relaxed);
+        self.done.notify_all();
+    }
+
+    fn wait(&self, started: Instant, budget: Duration, mut made: impl FnMut() -> bool) {
+        let mut held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !made() {
+            let rest = budget.saturating_sub(started.elapsed());
+            if rest.is_zero() {
+                break;
+            }
+            held = self.done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
 
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
@@ -217,7 +254,7 @@ fn wait_budget() -> Duration {
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
+            .unwrap_or(100);
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
@@ -337,16 +374,7 @@ fn wait(p: &Pending, frame: u64) {
         return;
     }
     let started = Instant::now();
-    let (lock, done) = &DONE;
-    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
-    while p.made.get().is_none() {
-        let rest = left.saturating_sub(started.elapsed());
-        if rest.is_zero() {
-            break;
-        }
-        held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
-    }
-    drop(held);
+    p.completion.wait(started, left, || p.made.get().is_some());
     let waited = started.elapsed().min(left);
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
@@ -596,6 +624,54 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completing_another_pipeline_does_not_notify_this_waiter() {
+        let wanted = Pending::new(Vec::new(), None);
+        let other = Pending::new(Vec::new(), None);
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (finished, results) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let wanted = &wanted;
+            s.spawn(move || {
+                let mut entered = Some(entered);
+                wanted.completion.wait(Instant::now(), Duration::from_secs(5), || {
+                    if let Some(entered) = entered.take() {
+                        entered.send(()).unwrap();
+                    }
+                    wanted.made.get().is_some()
+                });
+                finished.send(wanted.made.get().is_some()).unwrap();
+            });
+            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            // The waiter has released the exact lock at least once.
+            drop(wanted.completion.lock.lock().unwrap());
+            other.make();
+            other.make();
+            assert_eq!(other.completion.notifications.load(Ordering::Relaxed), 1);
+            assert_eq!(wanted.completion.notifications.load(Ordering::Relaxed), 0);
+            wanted.make();
+            assert!(results.recv_timeout(Duration::from_secs(2)).unwrap());
+            assert_eq!(wanted.completion.notifications.load(Ordering::Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn pipeline_completion_observes_preexisting_result_and_keeps_timeout() {
+        let p = Pending::new(Vec::new(), None);
+        let began = Instant::now();
+        let budget = Duration::from_millis(10);
+        p.completion.wait(began, budget, || p.made.get().is_some());
+        assert!(p.made.get().is_none() && began.elapsed() >= budget);
+        p.make();
+        let mut calls = 0;
+        p.completion.wait(Instant::now(), budget, || {
+            calls += 1;
+            p.made.get().is_some()
+        });
+        assert_eq!(calls, 1);
+        assert!(matches!(p.made.get(), Some(None)));
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {

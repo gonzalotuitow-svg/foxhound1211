@@ -406,6 +406,126 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
     })
 }
 
+#[cfg(windows)]
+struct LinkedPair {
+    mesh: Arc<Shader>,
+    pixel: Option<Arc<Shader>>,
+}
+
+#[cfg(windows)]
+type LinkedKey = ([u8; 32], Option<[u8; 32]>);
+
+#[cfg(windows)]
+impl Shader {
+    fn from_translated(stage: &'static str, hash: String, translated: Translated) -> Arc<Shader> {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(translated));
+        Arc::new(Shader {
+            stage,
+            hash,
+            container: Vec::new(),
+            ambient: None,
+            translated: cell,
+        })
+    }
+}
+
+/// Re-translates a mesh shader together with its paired pixel shader (if any)
+/// so arbitrary mesh outputs unread by the pixel shader are pruned under
+/// D3D12's 32 KiB mesh output limit (`victory_shader::emit::MESH_OUTPUT_LIMIT`).
+#[cfg(windows)]
+pub(crate) fn translate_linked(
+    ms: &Shader,
+    ps: Option<&Shader>,
+) -> Option<(Arc<Shader>, Option<Arc<Shader>>)> {
+    static LINKED: Mutex<Option<HashMap<LinkedKey, Option<LinkedPair>>>> = Mutex::new(None);
+    let key: LinkedKey = (
+        *blake3::hash(&ms.container).as_bytes(),
+        ps.map(|p| *blake3::hash(&p.container).as_bytes()),
+    );
+    if let Some(hit) = LINKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&key))
+    {
+        return hit
+            .as_ref()
+            .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
+    }
+    crate::descriptor::host::probe_view_limit();
+    let result = match victory_shader::emit::translate_linked(
+        &ms.container,
+        ps.map(|p| p.container.as_slice()),
+    ) {
+        Ok((ms_host, ps_host)) => {
+            let ms_bytes = victory_shader::emit::mesh_output_bytes(&ms_host.dxil);
+            let ms_orig = ms.translated()?;
+            let ms_used = ms_orig.used.clone();
+            let ms_tables = crate::draw::TablePlan::new(&ms_used, &ms_host.root_indexed_views);
+            let mesh = Shader::from_translated(
+                ms.stage,
+                ms.hash.clone(),
+                Translated {
+                    host: ms_host,
+                    threads: ms_orig.threads,
+                    used: ms_used,
+                    tables: ms_tables,
+                    stores: ms_orig.stores,
+                    stores_by_address: ms_orig.stores_by_address,
+                    picks: Default::default(),
+                },
+            );
+            let pixel = match (ps, ps_host) {
+                (Some(p), Some(host)) => {
+                    let ps_orig = p.translated()?;
+                    let ps_used = ps_orig.used.clone();
+                    let ps_tables = crate::draw::TablePlan::new(&ps_used, &host.root_indexed_views);
+                    Some(Shader::from_translated(
+                        p.stage,
+                        p.hash.clone(),
+                        Translated {
+                            host,
+                            threads: ps_orig.threads,
+                            used: ps_used,
+                            tables: ps_tables,
+                            stores: ps_orig.stores,
+                            stores_by_address: ps_orig.stores_by_address,
+                            picks: Default::default(),
+                        },
+                    ))
+                }
+                _ => None,
+            };
+            tracing::info!(
+                mesh = %ms.hash,
+                pixel = ps.map_or("none", |p| p.hash.as_str()),
+                bytes = ms_bytes,
+                "mesh and pixel linked under 32 KiB output budget"
+            );
+            Some(LinkedPair { mesh, pixel })
+        }
+        Err(e) => {
+            tracing::warn!(
+                mesh = %ms.hash,
+                pixel = ps.map_or("none", |p| p.hash.as_str()),
+                error = %e,
+                "linked mesh/pixel translation failed"
+            );
+            None
+        }
+    };
+    let out = result
+        .as_ref()
+        .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
+    LINKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(key, result);
+    out
+}
+
 #[repr(C)]
 struct Pipeline {
     object: Object,
@@ -473,6 +593,11 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Host pipelines created since the start.
+pub(crate) fn made() -> u64 {
+    library::MADE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether the frame about to be shown is not, and the picture on the screen
 /// stays as it was (`VICTORY_FIRST_HOLD`, on unless `0`): on a first start
 /// ([`library::cold_start`]) while at least 64 host pipelines are being made,
@@ -521,8 +646,8 @@ pub(crate) fn take_left_out() -> u64 {
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
-/// (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// (every build: release logs name the top reasons every five seconds).
+#[cfg(windows)]
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
@@ -568,32 +693,34 @@ pub(crate) fn is_skipped(this: This) -> bool {
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
-/// for want of a host pipeline (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// for want of a host pipeline, or dropped with one (its binding or its
+/// buffers failed).
+#[cfg(windows)]
 pub(crate) fn note_drop(this: This) {
     let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
+        "no pipeline set".to_owned()
     } else {
         let p = pipeline(this);
-        skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
-            .or_else(|| make::missing(&p.host))
+        #[cfg(feature = "diagnostics")]
+        if let Some(hash) = skipped_shader(p) {
+            return note_why(format!("skipped shader {hash}"));
+        }
+        make::missing(&p.host).unwrap_or_else(|| format!("has a host pipeline, its binding or buffers failed: {}", make::hashes(&p.host)))
     };
-    if let Some(why) = why {
-        note_why(why);
-    }
+    note_why(why);
 }
 
-/// Counts a draw or dispatch dropped for `why` (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// Counts a draw or dispatch dropped for `why`.
+#[cfg(windows)]
 pub(crate) fn note_why(why: String) {
+    #[cfg(feature = "diagnostics")]
     crate::capture::op(0, || format!("DROPPED {why}"));
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
 }
 
-/// The drops counted since the last call, most first (diagnostics).
-#[cfg(all(windows, feature = "diagnostics"))]
+/// The drops counted since the last call, most first.
+#[cfg(windows)]
 pub(crate) fn take_drops() -> Vec<(String, u64)> {
     let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();

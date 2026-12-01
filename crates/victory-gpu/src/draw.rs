@@ -899,6 +899,26 @@ mod heap_range_tests {
     }
 }
 
+#[cfg(test)]
+mod output_size_tests {
+    use super::State;
+
+    /// `VICTORY_OUTPUT_SIZE` parses to the named size (case and spacing
+    /// tolerated), and anything unset or malformed falls back to 2560x1440.
+    #[test]
+    fn parses_the_output_size_or_falls_back() {
+        assert_eq!(State::output_size_of(Some("3440x1440")), (3440, 1440));
+        assert_eq!(State::output_size_of(Some("2560x1440")), (2560, 1440));
+        assert_eq!(State::output_size_of(Some(" 3440X1440 ")), (3440, 1440));
+        assert_eq!(State::output_size_of(None), (2560, 1440));
+        assert_eq!(State::output_size_of(Some("")), (2560, 1440));
+        assert_eq!(State::output_size_of(Some("garbage")), (2560, 1440));
+        assert_eq!(State::output_size_of(Some("3440x")), (2560, 1440));
+        assert_eq!(State::output_size_of(Some("0x1440")), (2560, 1440));
+        assert_eq!(State::output_size_of(Some("3440x0")), (2560, 1440));
+    }
+}
+
 /// Textures brought up to date for shaders that pick them by index
 /// ([`State::heap_textures`]), the bytes of their memory, and the slots
 /// still waiting.
@@ -1157,10 +1177,11 @@ fn before<T>(slot: usize, f: impl FnOnce() -> T) -> T {
 pub(crate) static HEAP_TEXTURE_PASSES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
-/// Marks the last traced draw as not run on the host.
-#[cfg(feature = "diagnostics")]
+/// Counts why a draw was not run on the host, and marks the last traced
+/// draw (diagnostics).
 fn dropped(pipeline: usize) {
     crate::pipeline::note_drop(pipeline as This);
+    #[cfg(feature = "diagnostics")]
     if let Some(last) = FRAME.lock().unwrap_or_else(|e| e.into_inner()).last_mut() {
         last.push_str(" DROPPED");
     }
@@ -3869,11 +3890,9 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
             #[cfg(feature = "diagnostics")]
-            {
-                crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
-                self.list_dropped_roots([x, y, z]);
-            }
+            self.list_dropped_roots([x, y, z]);
             return;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
@@ -3882,11 +3901,9 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_drop(self.pipeline as This);
             #[cfg(feature = "diagnostics")]
-            {
-                crate::pipeline::note_drop(self.pipeline as This);
-                self.list_dropped_roots([x, y, z]);
-            }
+            self.list_dropped_roots([x, y, z]);
             return;
         };
         if !p.compute {
@@ -3895,6 +3912,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::pipeline::note_drop(self.pipeline as This);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -4531,7 +4549,6 @@ impl State {
         };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
     }
@@ -5036,7 +5053,6 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
     }
@@ -5070,13 +5086,14 @@ impl State {
         crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
-    /// With a 1440p output (`VICTORY_NATIVE_1440P=1`, set by the runner when
-    /// it patches the image for it): the frontend's last triangle is drawn
-    /// in output pixels, but some screens project it against the legacy
+    /// With a native 1440p-tall output (`VICTORY_NATIVE_1440P=1`, set by the
+    /// runner when it patches the image for it, and `VICTORY_OUTPUT_SIZE=WxH`
+    /// naming the output size): the frontend's last triangle is drawn in
+    /// output pixels, but some screens project it against the legacy
     /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
-    /// the projection lands on the 2560x1440 target. The scissor and target
-    /// stay 1440p. From DexNom's fork (`State::native_frontend_viewport`,
-    /// GPL-3.0-or-later).
+    /// the projection lands on the output target. The scissor and target
+    /// stay at the output size. From DexNom's fork
+    /// (`State::native_frontend_viewport`, GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
@@ -5087,7 +5104,10 @@ impl State {
         let [viewport] = self.viewports.as_slice() else {
             return None;
         };
-        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height) != (0.0, 0.0, 2560.0, 1440.0) {
+        let (output_width, output_height) = Self::output_size();
+        if (viewport.TopLeftX, viewport.TopLeftY, viewport.Width, viewport.Height)
+            != (0.0, 0.0, output_width as f32, output_height as f32)
+        {
             return None;
         }
         let pipeline = crate::pipeline::host_pipeline(self.pipeline as This)?;
@@ -5120,6 +5140,27 @@ impl State {
         static FIRST: std::sync::Once = std::sync::Once::new();
         FIRST.call_once(|| tracing::info!("the frontend's legacy 4K projection drawn on the 1440p target"));
         Some(D3D12_VIEWPORT { Width: 3840.0, Height: 2160.0, ..*viewport })
+    }
+
+    /// The output size the runner asked for (`VICTORY_OUTPUT_SIZE=WxH`, set
+    /// beside the 1440p and ultrawide patches), read once; else 2560x1440.
+    fn output_size() -> (u32, u32) {
+        static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+        *SIZE.get_or_init(|| Self::output_size_of(std::env::var("VICTORY_OUTPUT_SIZE").ok().as_deref()))
+    }
+
+    /// Parses `VICTORY_OUTPUT_SIZE=WxH` (fallback 2560x1440 when unset or
+    /// malformed): the output-pixel viewport the frontend's last triangle
+    /// draws with.
+    fn output_size_of(value: Option<&str>) -> (u32, u32) {
+        let asked = value.and_then(|v| {
+            let (w, h) = v.trim().split_once(['x', 'X'])?;
+            Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
+        });
+        match asked {
+            Some((w, h)) if w > 0 && h > 0 => (w, h),
+            _ => (2560, 1440),
+        }
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
@@ -5220,7 +5261,6 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
     }
@@ -5547,7 +5587,14 @@ impl State {
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {
-                self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
+                // A dispatch's group counts as the title's memory has them
+                // (the card reads the host copy, which an earlier dispatch
+                // may have written: then these are not what runs).
+                let groups = (kind == DISPATCH && crate::texture::committed(arguments as *const u8, 12))
+                    // SAFETY: 12 committed bytes of title memory.
+                    .then(|| unsafe { (arguments as *const [u32; 3]).read_unaligned() })
+                    .map_or(String::new(), |g| format!(" groups in title memory ({} {} {})", g[0], g[1], g[2]));
+                self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}{groups}"), kind == DISPATCH)
             });
             let epoch = list.epoch();
             if joining && call.single && !call.alone {

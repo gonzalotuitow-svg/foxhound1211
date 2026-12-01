@@ -154,40 +154,52 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    // A 1440p output instead of the Series X's 4K one (`native_1440p`): the
-    // patched image goes to a folder of its own, beside the stock one.
+    // A 1440p-tall output instead of the Series X's 4K one (`native_1440p`):
+    // 2560x1440 (`VICTORY_NATIVE_1440P=1`, or `VICTORY_RENDER_1080P=1` for a
+    // 1920x1080 scene scaled to 1440p) or 3440x1440 (`VICTORY_NATIVE_ULTRAWIDE=1`).
+    // The patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
-    let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    let ultrawide = std::env::var("VICTORY_NATIVE_ULTRAWIDE").as_deref() == Ok("1");
+    let native_1440p =
+        render_1080p || ultrawide || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
     let images = if native_1440p {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
-        if upscaler.is_some() && render_1080p {
+        let width = if ultrawide { native_1440p::ULTRAWIDE_WIDTH } else { native_1440p::WIDTH };
+        if upscaler.is_some() && render_1080p && !ultrawide {
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
-        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())
+        let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none() && !ultrawide, width)
             .map_err(|e| if victory_game::identify(&hash).is_some() { e } else { e.context(changed_copy(exe)) })?;
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
         unsafe {
-            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{}x{}", native_1440p::WIDTH, native_1440p::HEIGHT));
+            std::env::set_var("VICTORY_DISPLAY_MODE", format!("{width}x{}", native_1440p::HEIGHT));
+            std::env::set_var("VICTORY_OUTPUT_SIZE", format!("{width}x{}", native_1440p::HEIGHT));
             std::env::set_var("VICTORY_NATIVE_1440P", "1");
         }
         match upscaler.map(|mode| (mode, native_1440p::prepare_upscaler(&mut prepared, mode))) {
             Some((mode, Ok(()))) => {
-                let [rw, rh] = mode.render_size([native_1440p::WIDTH, native_1440p::HEIGHT]);
+                let [rw, rh] = mode.render_size([width, native_1440p::HEIGHT]);
                 println!(
-                    "display        {}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
-                    native_1440p::WIDTH,
+                    "display        {width}x{} SDR, scene {rw}x{rh} through the title's FidelityFX path ({})",
                     native_1440p::HEIGHT,
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr", mode.name()))?
+                let profile = if ultrawide { "ultrawide" } else { "1440p" };
+                cfg.cache_subdir(&format!("images/native-{profile}-upscaler-{}-sdr", mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
-                println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
-                cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
+                println!("display        {width}x{} SDR, scene {w}x{h}", native_1440p::HEIGHT);
+                cfg.cache_subdir(if ultrawide {
+                    "images/native-ultrawide-sdr"
+                } else if render_1080p {
+                    "images/1080p-to-1440p-sdr"
+                } else {
+                    "images/native-1440p-sdr"
+                })?
             }
         }
     } else if let Some(mode) = upscaler {
@@ -227,9 +239,12 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    // A missing manifest leaves id 0 and no storage quota. By the folder's own spelling of its
+    // name (`MicrosoftGame.Config` in a dump): a share that opens by exact name refused this
+    // one, and the start went on as title 0 with no quota (`victory_loader::file_in`).
+    let manifest = victory_loader::file_in(title_dir, "MicrosoftGame.config")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
@@ -251,7 +266,8 @@ pub fn run(
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
-        victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
+        let path = victory_loader::file_in(title_dir, name).unwrap_or_else(|| title_dir.join(name));
+        victory_hle::runtime::set_image_path(dll.base(), &path);
     }
     let imported: Vec<&str> = image
         .info()
@@ -358,6 +374,10 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // Mods that want to know about the mapped title (ScriptHook VI's `shvi_core.dll`): they were
+    // loaded by `load_mods`; tell each one that exports `victory_on_title_mapped`, before any
+    // title code runs.
+    notify_mods_title_mapped(image.base(), image.info().size_of_image as u64, exe);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -365,6 +385,69 @@ pub fn run(
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
+}
+
+/// Calls `victory_on_title_mapped(&TitleInfo)` in every DLL of `%LOCALAPPDATA%\victory\mods` that
+/// exports it (the DLLs are already loaded by `load_mods`). A mod without the export, or one that
+/// returns nonzero, is logged and skipped; the title runs on.
+#[cfg(windows)]
+fn notify_mods_title_mapped(base: usize, size: u64, exe: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct TitleInfo {
+        struct_size: u32,
+        version: u32,
+        image_base: *mut core::ffi::c_void,
+        image_size: u64,
+        exe_path: *const u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(module: *mut core::ffi::c_void, name: *const u8) -> *mut core::ffi::c_void;
+    }
+    let Some(dir) = std::env::var_os("LOCALAPPDATA")
+        .map(|d| std::path::PathBuf::from(d).join("victory").join("mods"))
+    else {
+        return;
+    };
+    let Ok(listed) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let mut dlls: Vec<std::path::PathBuf> = listed
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
+        .collect();
+    dlls.sort();
+    // An absolute path: the mod finds `<exe folder>\shvi\` from it. Kept for the whole run.
+    let exe_abs = std::path::absolute(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let exe_w: &'static [u16] = Vec::leak(exe_abs.as_os_str().encode_wide().chain([0]).collect());
+    for dll in dlls {
+        let path_w: Vec<u16> = dll.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: a NUL-terminated path; the call only looks up a module that is already loaded.
+        let module = unsafe { GetModuleHandleW(path_w.as_ptr()) };
+        if module.is_null() {
+            continue; // did not load; `load_mods` said so
+        }
+        // SAFETY: a NUL-terminated name and a loaded module.
+        let entry = unsafe { GetProcAddress(module, c"victory_on_title_mapped".as_ptr().cast()) };
+        if entry.is_null() {
+            continue;
+        }
+        let info = TitleInfo {
+            struct_size: size_of::<TitleInfo>() as u32,
+            version: 1,
+            image_base: base as *mut _,
+            image_size: size,
+            exe_path: exe_w.as_ptr(),
+        };
+        // SAFETY: the export's documented signature; `info` outlives the call.
+        let entry: unsafe extern "C" fn(*const TitleInfo) -> i32 = unsafe { std::mem::transmute(entry) };
+        let rc = unsafe { entry(&info) };
+        println!("Mod {} told of the mapped title: returned {rc}.", dll.display());
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps, watched values and
@@ -646,7 +729,8 @@ impl LateDlls {
                         dll.base()
                     );
                     show(name, dll.bind_imports(&resolver, self.policy)?);
-                    set_image_path(dll.base(), &self.title_dir.join(name));
+                    let path = victory_loader::file_in(&self.title_dir, name).unwrap_or_else(|| self.title_dir.join(name));
+                    set_image_path(dll.base(), &path);
                 }
                 // Visible before their `DllMain`s run, which may load more.
                 mapped.extend(new.iter().cloned());

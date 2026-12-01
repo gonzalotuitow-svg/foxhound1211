@@ -251,6 +251,14 @@ struct Functions {
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 static DLSS_READY: AtomicBool = AtomicBool::new(false);
 static FG_READY: AtomicBool = AtomicBool::new(false);
+/// Reflex low latency was asked for (frame generation's setup): it stays on
+/// for the process.
+static REFLEX_ON: AtomicBool = AtomicBool::new(false);
+
+/// Whether Reflex paces this process (set up with frame generation).
+pub(crate) fn reflex_on() -> bool {
+    REFLEX_ON.load(Acquire)
+}
 
 /// Streamline's proxies kept for frame generation: the device that made the
 /// direct queue and the queue the swap chain is made on.
@@ -365,6 +373,34 @@ fn frames_to_generate(most: u32) -> u32 {
         shown
     });
     (shown - 1).min(most.max(1))
+}
+
+/// The card's memory the layer leaves out of its budget while DLSS Frame
+/// Generation is loaded, in bytes: room for what DLSS and frame generation
+/// allocate while they run (`slEvaluateFeature`), which the texture queue's
+/// room test does not see coming. 256 MB and 256 MB more for each generated
+/// frame (2x 512 MB, 3x 768 MB, 4x 1,024 MB); `VICTORY_FRAMEGEN_RESERVE_MB`
+/// sets it (0: none, as before).
+///
+/// (2026-11-30, RTX 5070 12 GB, 1440p, DLSS Quality, 4x: the texture queue
+/// filled the card to its budget, 4,786 upscalings failed with "out of VRAM",
+/// 6 to 7 GB of the card's memory went to the PC's and every frame took
+/// 71.4 ms; DLSS Balanced and 3x on the same PC: no failure, 36 to 50 ms.)
+pub(crate) fn vram_headroom() -> u64 {
+    if !FG_READY.load(Acquire) {
+        return 0;
+    }
+    static SET: OnceLock<Option<u64>> = OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        let mb = std::env::var("VICTORY_FRAMEGEN_RESERVE_MB").ok()?.trim().parse::<u64>().ok()?;
+        tracing::info!(mb, "the card's memory left for DLSS Frame Generation (VICTORY_FRAMEGEN_RESERVE_MB)");
+        Some(mb)
+    });
+    let mb = set.unwrap_or_else(|| {
+        let generated = FG_FRAMES_ASKED.load(Relaxed).max(frames_to_generate(u32::MAX)).max(1);
+        256 + 256 * u64::from(generated)
+    });
+    mb << 20
 }
 
 /// Sets `marker` for `frame` on the title's thread unless it is set for that
@@ -735,7 +771,22 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     let sl = SL.get()?;
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
-    if code != 0 {
+    // Lab: with AMDNR (a build of OptiScaler) in the process, its hook of
+    // the device's creation gives Streamline that device before we do, and
+    // Streamline answers our hand-over with "invalid integration" (its log:
+    // "plugins already initialized"). The device is the same one, so we go
+    // on: the feature functions fetched below say whether it took.
+    // `VICTORY_SL_DEVICE_STRICT=1`: such an answer ends it, as before.
+    const INVALID_INTEGRATION: i32 = 19;
+    let given_before = code == INVALID_INTEGRATION && std::env::var_os("VICTORY_SL_DEVICE_STRICT").is_none_or(|v| v != "1");
+    if given_before {
+        tracing::info!(
+            "Streamline: slSetD3DDevice says the plugins have a device already ({}, {code}): something that hooks the device's \
+             creation (AMDNR) gave it first; going on with it",
+            abi::result_name(code)
+        );
+    }
+    if code != 0 && !given_before {
         tracing::warn!(
             "Streamline: slSetD3DDevice failed: {} ({code}); DLSS and frame generation stay off",
             abi::result_name(code)
@@ -794,6 +845,7 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
                 };
                 // SAFETY: filled options.
                 let code = unsafe { reflex(&options) };
+                REFLEX_ON.store(true, Release);
                 tracing::info!(code, result = abi::result_name(code), "Streamline: Reflex low latency on (needed by frame generation)");
             }
             queue = proxied_queue(sl, device);
@@ -1118,6 +1170,10 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             && (i != REACTIVE || plan.asked.reactive)
             && (i != EXPOSURE || camera.flags & plan::FFX_AUTO_EXPOSURE == 0)
     };
+    // For the timing run: the upscaling's inputs made ready, the upscaling
+    // itself and what the list records after it, each under a name.
+    #[cfg(feature = "diagnostics")]
+    host.note_op(|| "upscale inputs (Streamline)".to_owned());
     let mut textures: Textures = Default::default();
     for i in [COLOUR, DEPTH, MOTION, EXPOSURE, REACTIVE, OUTPUT] {
         if !used(i) {
@@ -1136,10 +1192,14 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
+    #[cfg(feature = "diagnostics")]
+    host.note_op(|| format!("upscale (Streamline) {:?} to {:?}", camera.render, camera.output));
     let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
+    #[cfg(feature = "diagnostics")]
+    host.note_op(|| "upscale's end (Streamline)".to_owned());
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);
     let all = EVALUATED_ALL.fetch_add(1, Relaxed) + 1;
