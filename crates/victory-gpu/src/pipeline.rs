@@ -172,12 +172,21 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader translated"
                     ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
+                    Err(e) => {
+                        // The container's 16-byte digest, which the wave-wide allowlist in
+                        // `victory_shader::emit` is keyed on (the hash above is not it): a log
+                        // that names it is enough to add a shader there.
+                        let digest = victory_shader::Container::parse(&self.container)
+                            .ok()
+                            .map(|c| c.digest.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            digest = ?digest,
+                            error = %e,
+                            "shader does not translate; its pipelines' draws are dropped"
+                        );
+                    }
                 }
                 done.ok()
             })
