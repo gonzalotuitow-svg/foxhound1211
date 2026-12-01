@@ -74,6 +74,9 @@ fn book() -> Option<&'static Mutex<Book>> {
             walk_shaders(&dir, |_, hash, _, _| {
                 shaders.insert(hash);
             }),
+            walk_pipelines(&dir, |_, bytes| {
+                keys.extend(bytes.first_chunk::<16>().copied());
+            }),
             pipeline_end,
         ];
         for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
